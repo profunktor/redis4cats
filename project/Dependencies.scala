@@ -14,7 +14,7 @@ object Dependencies {
 
     val logback = "1.6.8"
 
-    val munit           = "1.3.6"
+    val munit           = "1.3.7"
     val munitScalacheck = "1.3.1"
 
   }
