@@ -35,6 +35,7 @@ import io.lettuce.core.models.stream.{
   PendingMessages => JPendingMessages,
   StreamEntryDeletionResult => JStreamEntryDeletionResult
 }
+import io.lettuce.core.probabilistic.{ BfInfoValue => JBfInfoValue }
 import io.lettuce.core.{ StringMatchResult => JStringMatchResult }
 import io.lettuce.core.{ TrackingInfo => JTrackingInfo }
 
@@ -124,6 +125,19 @@ object effects {
   final case class ScoreWithValue[V](score: Score, value: V)
   final case class ZRange[V](start: V, end: V)
   final case class RangeLimit(offset: Long, count: Long)
+
+  /** Selector for the unified `ZRANGE` family: by rank (index), by score, or lexicographically, each optionally
+    * reversed. `ByLex` deliberately sits outside the sealed hierarchy: a lex range carries no scores, so only
+    * index/score selectors can back `zRangeWithScores`.
+    */
+  sealed trait ZRangeBy
+  object ZRangeBy {
+    final case class ByIndex(start: Long, stop: Long, rev: Boolean = false) extends ZRangeBy
+    final case class ByScore[T](range: ZRange[T], limit: Option[RangeLimit] = None, rev: Boolean = false)(
+        implicit private[redis4cats] val num: Numeric[T]
+    ) extends ZRangeBy
+    final case class ByLex[V](range: ZRange[V], limit: Option[RangeLimit] = None, rev: Boolean = false)
+  }
 
   sealed trait SortOrder
   object SortOrder {
@@ -1574,4 +1588,44 @@ object effects {
         prefixes = info.getPrefixes.asScala.toList
       )
   }
+
+  sealed trait BfScaling
+  object BfScaling {
+    final case class Expansion(rate: Long) extends BfScaling
+    case object NonScaling extends BfScaling
+  }
+
+  final case class BfReserveArgs(scaling: Option[BfScaling] = None)
+
+  sealed trait BfInsertArgs
+  object BfInsertArgs {
+    final case class Create(
+        capacity: Option[Long] = None,
+        errorRate: Option[Double] = None,
+        scaling: Option[BfScaling] = None
+    ) extends BfInsertArgs
+    case object NoCreate extends BfInsertArgs
+  }
+
+  final case class BfInfo(
+      capacity: Long,
+      size: Long,
+      numberOfFilters: Long,
+      numberOfItemsInserted: Long,
+      expansionRate: Option[Long]
+  )
+  object BfInfo {
+    import dev.profunktor.redis4cats.JavaConversions._
+
+    private[redis4cats] def fromLettuce(info: JBfInfoValue): BfInfo =
+      BfInfo(
+        capacity = Long.unbox(info.getCapacity),
+        size = Long.unbox(info.getSize),
+        numberOfFilters = Long.unbox(info.getNumberOfFilters),
+        numberOfItemsInserted = Long.unbox(info.getNumberOfItemsInserted),
+        expansionRate = info.getExpansionRate.toOption
+      )
+  }
+
+  final case class BfScanDumpChunk(iterator: Long, data: Array[Byte])
 }

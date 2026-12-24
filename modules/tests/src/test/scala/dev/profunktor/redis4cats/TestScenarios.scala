@@ -590,7 +590,7 @@ trait TestScenarios { self: FunSuite =>
       _ <- IO(assert(minBPop1.isEmpty))
       maxBPop1 <- redis.bzPopMax(timeout, NonEmptyList.one(testKey))
       _ <- IO(assert(maxBPop1.isEmpty))
-      t <- redis.zRevRangeByScore(testKey, ZRange(0, 2), limit = None)
+      t <- redis.zRange(testKey, ZRangeBy.ByScore(ZRange(0, 2), rev = true))
       _ <- IO(assert(t.isEmpty))
       add2 <- redis.zAdd(testKey, args = None, scoreWithValue1, scoreWithValue2)
       _ <- IO(assertEquals(add2, 2L))
@@ -606,12 +606,34 @@ trait TestScenarios { self: FunSuite =>
       _ <- IO(assert(maxBPop2.contains((testKey, scoreWithValue2))))
       _ <- redis.zCard(testKey).map(card => assert(card == 0L))
       _ <- redis.zAdd(testKey, args = None, scoreWithValue1, scoreWithValue2)
-      x <- redis.zRevRangeByScore(testKey, ZRange(0, 2), limit = None)
+      x <- redis.zRange(testKey, ZRangeBy.ByScore(ZRange(0, 2), rev = true))
       _ <- IO(assertEquals(x, List(1L)))
       y <- redis.zCard(testKey)
       _ <- IO(assert(y == 2L))
       z <- redis.zCount(testKey, ZRange(0, 1))
       _ <- IO(assert(z == 1L))
+      byIdx <- redis.zRange(testKey, ZRangeBy.ByIndex(0, -1))
+      _ <- IO(assertEquals(byIdx, List(1L, 2L)))
+      byIdxRev <- redis.zRange(testKey, ZRangeBy.ByIndex(0, -1, rev = true))
+      _ <- IO(assertEquals(byIdxRev, List(2L, 1L)))
+      byIdxRevScores <- redis.zRangeWithScores(testKey, ZRangeBy.ByIndex(0, -1, rev = true))
+      _ <- IO(assertEquals(byIdxRevScores, List(scoreWithValue2, scoreWithValue1)))
+      byScoreLimit <- redis.zRange(testKey, ZRangeBy.ByScore(ZRange(0, 5), limit = Some(RangeLimit(0, 1))))
+      _ <- IO(assertEquals(byScoreLimit, List(1L)))
+      byScoreRevScores <- redis.zRangeWithScores(testKey, ZRangeBy.ByScore(ZRange(0, 5), rev = true))
+      _ <- IO(assertEquals(byScoreRevScores, List(scoreWithValue2, scoreWithValue1)))
+      lexKey = "{same_hash_slot}:zlex"
+      _ <- redis.zAdd(
+             lexKey,
+             args = None,
+             ScoreWithValue(Score(0), 1L),
+             ScoreWithValue(Score(0), 2L),
+             ScoreWithValue(Score(0), 3L)
+           )
+      byLex <- redis.zRange(lexKey, ZRangeBy.ByLex(ZRange(1L, 3L), limit = Some(RangeLimit(0, 2))))
+      _ <- IO(assertEquals(byLex, List(1L, 2L)))
+      byLexRev <- redis.zRange(lexKey, ZRangeBy.ByLex(ZRange(1L, 3L), rev = true))
+      _ <- IO(assertEquals(byLexRev, List(3L, 2L, 1L)))
       presentScore <- redis.zScore(testKey, 1L)
       _ <- IO(assertEquals(presentScore, Some(1d)))
       missingScore <- redis.zScore(testKey, 999L)
@@ -1694,6 +1716,55 @@ trait TestScenarios { self: FunSuite =>
       _ <- redis.pfMerge(key3, key2, key)
       c4 <- redis.pfCount(key3)
       _ <- IO(assert(c4 > 0, "merged hyperloglog should think it has more than 0 items in"))
+    } yield ()
+  }
+
+  def bloomFilterScenario(redis: RedisCommands[IO, String, String]): IO[Unit] = {
+    val key         = "bloom"
+    val restoredKey = "bloom:restored"
+    val fullKey     = "bloom:full"
+
+    def dumpAll(iterator: Long, acc: List[BfScanDumpChunk]): IO[List[BfScanDumpChunk]] =
+      redis.bfScanDump(key, iterator).flatMap {
+        case None        => IO.pure(acc.reverse)
+        case Some(chunk) => dumpAll(chunk.iterator, chunk :: acc)
+      }
+
+    for {
+      _ <- redis.del(key, restoredKey, fullKey) // ensure bfReserve doesn't fail due to an existing key
+      _ <- redis.bfReserve(key, 0.001, 100L)
+      a1 <- redis.bfAdd(key, "a")
+      a2 <- redis.bfAdd(key, "a")
+      _ <- IO(assertEquals((a1, a2), (true, false)))
+      m <- redis.bfMAdd(key, "a", "b", "c")
+      _ <- IO(assertEquals(m, List(Some(false), Some(true), Some(true))))
+      e <- redis.bfExists(key, "b")
+      _ <- IO(assert(e))
+      me <- redis.bfMExists(key, "a", "c")
+      _ <- IO(assertEquals(me, List(true, true)))
+      card <- redis.bfCard(key)
+      _ <- IO(assertEquals(card, 3L))
+      info <- redis.bfInfo(key)
+      _ <- IO(assertEquals((info.capacity, info.numberOfItemsInserted, info.expansionRate), (100L, 3L, Some(2L))))
+      chunks <- dumpAll(0L, Nil)
+      _ <- chunks.traverse_(c => redis.bfLoadChunk(restoredKey, c))
+      restored <- redis.bfMExists(restoredKey, "a", "b", "c")
+      _ <- IO(assertEquals(restored, List(true, true, true)))
+      noCreate <- redis.bfInsert(fullKey, BfInsertArgs.NoCreate, "a").attempt
+      _ <- IO(assert(noCreate.left.exists { ex =>
+             ex.isInstanceOf[RedisCommandExecutionException] &&
+             ex.getMessage.startsWith("ERR not found")
+           }))
+      full <- redis.bfInsert(
+                fullKey,
+                BfInsertArgs.Create(capacity = Some(2L), scaling = Some(BfScaling.NonScaling)),
+                "a",
+                "b",
+                "c"
+              )
+      _ <- IO(assertEquals(full, List(Some(true), Some(true), None)))
+      fullInfo <- redis.bfInfo(fullKey)
+      _ <- IO(assertEquals(fullInfo.expansionRate, None))
     } yield ()
   }
 
