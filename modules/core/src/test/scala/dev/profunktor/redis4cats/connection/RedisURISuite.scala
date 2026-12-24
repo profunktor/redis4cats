@@ -26,20 +26,10 @@ class RedisURISuite extends FunSuite {
 
   private type ErrOr[A] = Either[Throwable, A]
 
-  // Lettuce 7 removed RedisURI.getPassword/getUsername; credentials now live in a (lambda)
-  // RedisCredentialsProvider whose only accessor returns a reactor Mono. We resolve it reflectively
-  // (resolveCredentials().block()) so the Scala compiler never parses reactor's JSR-305 @Nullable
-  // annotations (scala/bug#7014, fatal under -Werror). Version-robust across Lettuce 6 and 7.
-  private def creds(uri: RedisURI): io.lettuce.core.RedisCredentials = {
-    val provider = uri.underlying.getCredentialsProvider
-    val mono =
-      Class.forName("io.lettuce.core.RedisCredentialsProvider").getMethod("resolveCredentials").invoke(provider)
-    Class
-      .forName("reactor.core.publisher.Mono")
-      .getMethod("block")
-      .invoke(mono)
-      .asInstanceOf[io.lettuce.core.RedisCredentials]
-  }
+  // RedisURI has no getPassword/getUsername: credentials live behind a CredentialsProvider whose
+  // accessor returns a CompletionStage, so we resolve that to read them.
+  private def creds(uri: RedisURI): io.lettuce.core.RedisCredentials =
+    uri.underlying.getCredentialsProviderAsync.resolveCredentialsAsync().toCompletableFuture.get()
 
   private def usernameOf(uri: RedisURI): Option[String] =
     Option(creds(uri).getUsername)
