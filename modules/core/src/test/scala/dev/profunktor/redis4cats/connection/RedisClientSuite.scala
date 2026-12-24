@@ -28,18 +28,10 @@ class RedisClientSuite extends FunSuite {
   implicit val ioRuntime: IORuntime = cats.effect.unsafe.IORuntime.global
 
   // RedisClient.create opens no socket (connection is explicit), and ShutdownConfig defaults to
-  // quietPeriod=0, so building/releasing the resource needs no running Redis. Lettuce 7 removed
-  // RedisURI.getPassword, so we resolve the credentials provider's Mono reflectively (avoids the
-  // reactor JSR-305 annotation classfile-parse bug, scala/bug#7014). Works on Lettuce 6 and 7.
+  // quietPeriod=0, so building/releasing the resource needs no running Redis. RedisURI exposes its
+  // credentials only through a CredentialsProvider, so we resolve its CompletionStage to read them.
   private def passwordOf(uri: RedisURI): String = {
-    val provider = uri.underlying.getCredentialsProvider
-    val mono =
-      Class.forName("io.lettuce.core.RedisCredentialsProvider").getMethod("resolveCredentials").invoke(provider)
-    val rc = Class
-      .forName("reactor.core.publisher.Mono")
-      .getMethod("block")
-      .invoke(mono)
-      .asInstanceOf[io.lettuce.core.RedisCredentials]
+    val rc = uri.underlying.getCredentialsProviderAsync.resolveCredentialsAsync().toCompletableFuture.get()
     Option(rc.getPassword).map(new String(_)).orNull
   }
 
